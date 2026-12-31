@@ -25,6 +25,7 @@ import (
 
 	"github.com/kubernetes-sigs/aws-fsx-openzfs-csi-driver/pkg/cloud"
 	"github.com/kubernetes-sigs/aws-fsx-openzfs-csi-driver/pkg/driver/internal"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 )
 
@@ -74,7 +76,7 @@ func newNodeService(driverOptions *DriverOptions) nodeService {
 
 	// Remove taint from node to indicate driver startup success
 	// This is done at the last possible moment to prevent race conditions or false positive removals
-	go tryRemoveNotReadyTaintUntilSucceed(time.Second, func() error {
+	go tryRemoveNotReadyTaintUntilSucceed(time.Second, 30*time.Second, func() error {
 		return removeNotReadyTaint(cloud.DefaultKubernetesAPIClient)
 	})
 
@@ -366,6 +368,10 @@ func removeNotReadyTaint(k8sClient cloud.KubernetesAPIClient) error {
 		return nil
 	}
 
+	if err := checkDriverRegistration(clientset, nodeName, DriverName); err != nil {
+		return err
+	}
+
 	patchRemoveTaints := []JSONPatch{
 		{
 			OP:    "test",
@@ -392,8 +398,32 @@ func removeNotReadyTaint(k8sClient cloud.KubernetesAPIClient) error {
 	return nil
 }
 
+// checkDriverRegistration verifies that the driver is registered in the CSINode
+// object by checking that the CSINode exists and lists the driver name in
+// Spec.Drivers. Allocatable is intentionally not required because this driver
+// does not report a volume attach limit.
+func checkDriverRegistration(clientset kubernetes.Interface, nodeName, driverName string) error {
+	csiNode, err := clientset.StorageV1().CSINodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			klog.Warningf("Cannot check CSINode registration due to insufficient RBAC permissions (need 'get' on 'csinodes.storage.k8s.io'). "+
+				"The startup taint %s will NOT be removed until permissions are granted. "+
+				"Please update the driver's ClusterRole to include this permission.", AgentNotReadyNodeTaintKey)
+		}
+		return fmt.Errorf("failed to get CSINode for node %s: %w", nodeName, err)
+	}
+
+	for _, driver := range csiNode.Spec.Drivers {
+		if driver.Name == driverName {
+			return nil
+		}
+	}
+	return fmt.Errorf("driver %s not yet listed in CSINode for node %s", driverName, nodeName)
+}
+
 // removing the taint may fail, this retries until it succeeds, ensuring the taint will eventually be removed
-func tryRemoveNotReadyTaintUntilSucceed(interval time.Duration, removeFn func() error) {
+func tryRemoveNotReadyTaintUntilSucceed(interval, maxInterval time.Duration, removeFn func() error) {
+	currentInterval := interval
 	for {
 		err := removeFn()
 		if err == nil {
@@ -401,6 +431,12 @@ func tryRemoveNotReadyTaintUntilSucceed(interval time.Duration, removeFn func() 
 		}
 
 		klog.ErrorS(err, "Unexpected failure when attempting to remove node taint(s)")
-		time.Sleep(interval)
+		time.Sleep(currentInterval)
+		if currentInterval < maxInterval {
+			currentInterval *= 2
+			if currentInterval > maxInterval {
+				currentInterval = maxInterval
+			}
+		}
 	}
 }

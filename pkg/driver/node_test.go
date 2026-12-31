@@ -19,7 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +27,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/golang/mock/gomock"
@@ -860,126 +867,182 @@ func TestNodeUnpublishVolume(t *testing.T) {
 }
 
 func TestRemoveNotReadyTaint(t *testing.T) {
-	nodeName := "test-node-123"
+	const nodeName = "test-node-123"
+	taint := corev1.Taint{
+		Key:    AgentNotReadyNodeTaintKey,
+		Effect: corev1.TaintEffectNoSchedule,
+	}
+	taintedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+		Spec:       corev1.NodeSpec{Taints: []corev1.Taint{taint}},
+	}
+	registeredCSINode := &storagev1.CSINode{
+		ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+		Spec: storagev1.CSINodeSpec{
+			Drivers: []storagev1.CSINodeDriver{
+				{Name: "another-driver"},
+				{Name: DriverName},
+			},
+		},
+	}
 	testCases := []struct {
-		name      string
-		setup     func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error)
-		expResult error
+		name             string
+		unsetNodeName    bool
+		objects          []runtime.Object
+		clientErr        error
+		react            func(*fake.Clientset)
+		wantErr          string
+		wantPatch        bool
+		wantTaintPresent bool
+		wantTaintRemoved bool
 	}{
 		{
-			name: "missing CSI_NODE_NAME",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				return func() (kubernetes.Interface, error) {
-					t.Fatalf("Unexpected call to k8s client getter")
-					return nil, nil
-				}
-			},
-			expResult: nil,
+			name:          "missing CSI_NODE_NAME",
+			unsetNodeName: true,
 		},
 		{
-			name: "failed to setup k8s client",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				t.Setenv("CSI_NODE_NAME", nodeName)
-				return func() (kubernetes.Interface, error) {
-					return nil, fmt.Errorf("Failed setup!")
-				}
-			},
-			expResult: nil,
+			name:      "failed to setup k8s client",
+			clientErr: fmt.Errorf("Failed setup!"),
 		},
 		{
 			name: "failed to get node",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				t.Setenv("CSI_NODE_NAME", nodeName)
-				getNodeMock, _ := getNodeMock(mockCtl, nodeName, nil, fmt.Errorf("Failed to get node!"))
-
-				return func() (kubernetes.Interface, error) {
-					return getNodeMock, nil
-				}
+			react: func(client *fake.Clientset) {
+				client.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("Failed to get node!")
+				})
 			},
-			expResult: fmt.Errorf("Failed to get node!"),
+			wantErr: "Failed to get node!",
 		},
 		{
 			name: "no taints to remove",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				t.Setenv("CSI_NODE_NAME", nodeName)
-				getNodeMock, _ := getNodeMock(mockCtl, nodeName, &corev1.Node{}, nil)
-
-				return func() (kubernetes.Interface, error) {
-					return getNodeMock, nil
-				}
+			objects: []runtime.Object{
+				&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}},
 			},
-			expResult: nil,
+		},
+		{
+			name: "failed to get CSINode",
+			objects: []runtime.Object{
+				taintedNode.DeepCopy(),
+			},
+			wantErr:          "failed to get CSINode",
+			wantTaintPresent: true,
+		},
+		{
+			name: "driver not yet registered",
+			objects: []runtime.Object{
+				taintedNode.DeepCopy(),
+				&storagev1.CSINode{
+					ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+					Spec: storagev1.CSINodeSpec{
+						Drivers: []storagev1.CSINodeDriver{{Name: "another-driver"}},
+					},
+				},
+			},
+			wantErr:          "not yet listed in CSINode",
+			wantTaintPresent: true,
+		},
+		{
+			name: "forbidden CSINode",
+			objects: []runtime.Object{
+				taintedNode.DeepCopy(),
+			},
+			react: func(client *fake.Clientset) {
+				client.PrependReactor("get", "csinodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(
+						schema.GroupResource{Group: "storage.k8s.io", Resource: "csinodes"},
+						nodeName,
+						fmt.Errorf("forbidden"),
+					)
+				})
+			},
+			wantErr:          "failed to get CSINode",
+			wantTaintPresent: true,
 		},
 		{
 			name: "failed to patch node",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				t.Setenv("CSI_NODE_NAME", nodeName)
-				getNodeMock, mockNode := getNodeMock(mockCtl, nodeName, &corev1.Node{
-					Spec: corev1.NodeSpec{
-						Taints: []corev1.Taint{
-							{
-								Key:    AgentNotReadyNodeTaintKey,
-								Effect: "NoExecute",
-							},
-						},
-					},
-				}, nil)
-				mockNode.EXPECT().Patch(gomock.Any(), gomock.Eq(nodeName), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, fmt.Errorf("Failed to patch node!"))
-
-				return func() (kubernetes.Interface, error) {
-					return getNodeMock, nil
-				}
+			objects: []runtime.Object{
+				taintedNode.DeepCopy(),
+				registeredCSINode.DeepCopy(),
 			},
-			expResult: fmt.Errorf("Failed to patch node!"),
+			react: func(client *fake.Clientset) {
+				client.PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("Failed to patch node!")
+				})
+			},
+			wantErr:          "Failed to patch node!",
+			wantPatch:        true,
+			wantTaintPresent: true,
 		},
 		{
-			name: "success",
-			setup: func(t *testing.T, mockCtl *gomock.Controller) func() (kubernetes.Interface, error) {
-				t.Setenv("CSI_NODE_NAME", nodeName)
-				getNodeMock, mockNode := getNodeMock(mockCtl, nodeName, &corev1.Node{
-					Spec: corev1.NodeSpec{
-						Taints: []corev1.Taint{
-							{
-								Key:    AgentNotReadyNodeTaintKey,
-								Effect: "NoSchedule",
-							},
-						},
-					},
-				}, nil)
-				mockNode.EXPECT().Patch(gomock.Any(), gomock.Eq(nodeName), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
-
-				return func() (kubernetes.Interface, error) {
-					return getNodeMock, nil
-				}
+			name: "success after driver registration",
+			objects: []runtime.Object{
+				taintedNode.DeepCopy(),
+				registeredCSINode.DeepCopy(),
 			},
-			expResult: nil,
+			wantPatch:        true,
+			wantTaintRemoved: true,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			mockCtl := gomock.NewController(t)
-			defer mockCtl.Finish()
-
-			k8sClientGetter := tc.setup(t, mockCtl)
+			if tc.unsetNodeName {
+				t.Setenv("CSI_NODE_NAME", "")
+			} else {
+				t.Setenv("CSI_NODE_NAME", nodeName)
+			}
+			client := fake.NewSimpleClientset(tc.objects...)
+			if tc.react != nil {
+				tc.react(client)
+			}
+			k8sClientGetter := func() (kubernetes.Interface, error) {
+				if tc.unsetNodeName {
+					t.Fatalf("Unexpected call to k8s client getter")
+				}
+				if tc.clientErr != nil {
+					return nil, tc.clientErr
+				}
+				return client, nil
+			}
 			result := removeNotReadyTaint(k8sClientGetter)
 
-			if !reflect.DeepEqual(result, tc.expResult) {
-				t.Fatalf("Expected result `%v`, got result `%v`", tc.expResult, result)
+			if tc.wantErr == "" {
+				if result != nil {
+					t.Fatalf("Expected no error, got %v", result)
+				}
+			} else if result == nil || !strings.Contains(result.Error(), tc.wantErr) {
+				t.Fatalf("Expected error containing %q, got %v", tc.wantErr, result)
+			}
+
+			patched := false
+			for _, action := range client.Actions() {
+				if action.GetVerb() == "patch" && action.GetResource().Resource == "nodes" {
+					patched = true
+				}
+			}
+			if patched != tc.wantPatch {
+				t.Errorf("Node patched = %t, want %t", patched, tc.wantPatch)
+			}
+
+			if tc.wantTaintPresent || tc.wantTaintRemoved {
+				node, err := client.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("Failed to get node after taint removal: %v", err)
+				}
+				hasTaint := false
+				for _, got := range node.Spec.Taints {
+					if got.Key == AgentNotReadyNodeTaintKey {
+						hasTaint = true
+					}
+				}
+				if tc.wantTaintPresent && !hasTaint {
+					t.Errorf("Expected taint %q to remain on node", AgentNotReadyNodeTaintKey)
+				}
+				if tc.wantTaintRemoved && hasTaint {
+					t.Errorf("Expected taint %q to be removed from node", AgentNotReadyNodeTaintKey)
+				}
 			}
 		})
 	}
-}
-
-func getNodeMock(mockCtl *gomock.Controller, nodeName string, returnNode *corev1.Node, returnError error) (kubernetes.Interface, *driverMocks.MockNodeInterface) {
-	mockClient := driverMocks.NewMockKubernetesClient(mockCtl)
-	mockCoreV1 := driverMocks.NewMockCoreV1Interface(mockCtl)
-	mockNode := driverMocks.NewMockNodeInterface(mockCtl)
-
-	mockClient.EXPECT().CoreV1().Return(mockCoreV1).MinTimes(1)
-	mockCoreV1.EXPECT().Nodes().Return(mockNode).MinTimes(1)
-	mockNode.EXPECT().Get(gomock.Any(), gomock.Eq(nodeName), gomock.Any()).Return(returnNode, returnError).MinTimes(1)
-
-	return mockClient, mockNode
 }
 
 func expectErr(t *testing.T, actualErr error, expectedCode codes.Code) {
@@ -1000,7 +1063,7 @@ func expectErr(t *testing.T, actualErr error, expectedCode codes.Code) {
 func TestTryRemoveNotReadyTaintUntilSucceed(t *testing.T) {
 	{
 		i := 0
-		tryRemoveNotReadyTaintUntilSucceed(time.Second, func() error {
+		tryRemoveNotReadyTaintUntilSucceed(time.Millisecond, 4*time.Millisecond, func() error {
 			i++
 			if i < 3 {
 				return errors.New("test")
@@ -1015,7 +1078,7 @@ func TestTryRemoveNotReadyTaintUntilSucceed(t *testing.T) {
 	}
 	{
 		i := 0
-		tryRemoveNotReadyTaintUntilSucceed(time.Second, func() error {
+		tryRemoveNotReadyTaintUntilSucceed(time.Millisecond, 4*time.Millisecond, func() error {
 			i++
 			return nil
 		})
