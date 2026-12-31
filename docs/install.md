@@ -91,6 +91,9 @@ kubectl taint nodes $NODE_NAME fsx.openzfs.csi.aws.com/agent-not-ready:NoExecute
 ```
 Note that any effect will work, but `NoExecute` is recommended. 
 
+The driver waits until `fsx.openzfs.csi.aws.com` is registered in the node's `CSINode` before it removes the startup taint.
+If you manage RBAC yourself, grant `get` on `csinodes.storage.k8s.io` to the node service account; otherwise the taint remains on the node and a warning is logged.
+
 EKS Managed Node Groups support automatically tainting nodes, see [here](https://docs.aws.amazon.com/eks/latest/userguide/node-taints-managed-node-groups.html) for more details.
 
 ### Deploy driver
